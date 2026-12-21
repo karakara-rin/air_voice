@@ -1,0 +1,25 @@
+@import "tailwindcss";
+
+@keyframes pulse-bar {
+  0%, 100% {
+    transform: scaleY(0.35);
+    opacity: 0.65;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.animate-wave-1 {
+  animation: pulse-bar 0.9s ease-in-out infinite;
+}
+.animate-wave-2 {
+  animation: pulse-bar 0.9s ease-in-out 0.15s infinite;
+}
+.animate-wave-3 {
+  animation: pulse-bar 0.9s ease-in-out 0.3s infinite;
+}
+.animate-wave-4 {
+  animation: pulse-bar 0.9s ease-in-out 0.45s infinite;
+}
