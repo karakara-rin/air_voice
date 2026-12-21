@@ -110,7 +110,10 @@ fn start_recording_internal(app: &AppHandle, state: &Arc<AppState>) {
     if state.recorder.is_recording() {
         return;
     }
-    match state.recorder.start() {
+    let app_handle = app.clone();
+    match state.recorder.start(move |level| {
+        let _ = app_handle.emit("audio-level", level);
+    }) {
         Ok(()) => emit_status(app, state, "recording", None),
         Err(e) => {
             emit_status(app, state, "error", Some(e.to_string()));
@@ -124,8 +127,14 @@ fn stop_and_process_internal(app: AppHandle, state: Arc<AppState>) {
         return;
     }
 
-    let wav_bytes = match state.recorder.stop() {
-        Ok(bytes) => bytes,
+    let vad_enabled = state
+        .settings
+        .lock()
+        .map(|s| s.vad_enabled)
+        .unwrap_or(true);
+
+    let recording = match state.recorder.stop(vad_enabled) {
+        Ok(res) => res,
         Err(e) => {
             emit_status(&app, &state, "error", Some(e.to_string()));
             schedule_overlay_hide(app);
@@ -133,6 +142,18 @@ fn stop_and_process_internal(app: AppHandle, state: Arc<AppState>) {
         }
     };
 
+    if !recording.has_speech {
+        emit_status(
+            &app,
+            &state,
+            "error",
+            Some("音声が検出されませんでした（無音スキップ）".to_string()),
+        );
+        schedule_overlay_hide(app);
+        return;
+    }
+
+    let wav_bytes = recording.wav_bytes;
     emit_status(&app, &state, "transcribing", None);
 
     tauri::async_runtime::spawn(async move {

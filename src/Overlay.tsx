@@ -3,19 +3,32 @@ import { listen } from "@tauri-apps/api/event";
 import { CheckCircle2, AlertCircle, Loader2 } from "lucide-react";
 import { PipelineEvent, TONE_LABELS } from "./types";
 
+const INITIAL_BARS = [0.18, 0.22, 0.28, 0.22, 0.18];
+
 export default function Overlay() {
   const [event, setEvent] = useState<PipelineEvent>({
     status: "recording",
     mode: "chat",
     message: null,
   });
+  const [bars, setBars] = useState<number[]>(INITIAL_BARS);
 
   useEffect(() => {
-    const unlistenPromise = listen<PipelineEvent>("pipeline-status", (e) => {
+    const unlistenStatus = listen<PipelineEvent>("pipeline-status", (e) => {
       setEvent(e.payload);
+      if (e.payload.status !== "recording") {
+        setBars(INITIAL_BARS);
+      }
     });
+
+    const unlistenLevel = listen<number>("audio-level", (e) => {
+      const level = Math.max(0.12, Math.min(1, e.payload));
+      setBars((prev) => [...prev.slice(1), level]);
+    });
+
     return () => {
-      unlistenPromise.then((fn) => fn());
+      unlistenStatus.then((fn) => fn());
+      unlistenLevel.then((fn) => fn());
     };
   }, []);
 
@@ -37,10 +50,15 @@ export default function Overlay() {
       >
         {isRecording && (
           <div className="flex items-center gap-0.5 h-4">
-            <span className="w-1 h-4 rounded-full bg-sky-400 animate-wave-1" />
-            <span className="w-1 h-4 rounded-full bg-sky-400 animate-wave-2" />
-            <span className="w-1 h-4 rounded-full bg-indigo-400 animate-wave-3" />
-            <span className="w-1 h-4 rounded-full bg-indigo-400 animate-wave-4" />
+            {bars.map((v, idx) => (
+              <span
+                key={idx}
+                style={{ height: `${Math.max(20, Math.round(v * 100))}%` }}
+                className={`w-1 rounded-full transition-all duration-75 ${
+                  idx >= 2 ? "bg-indigo-400" : "bg-sky-400"
+                }`}
+              />
+            ))}
           </div>
         )}
         {isBusy && <Loader2 className="w-4 h-4 text-sky-400 animate-spin" />}
@@ -52,7 +70,7 @@ export default function Overlay() {
           {event.status === "transcribing" && "文字起こし中..."}
           {event.status === "formatting" && "日本語整形中..."}
           {isDone && "入力完了"}
-          {isError && (event.message ? event.message.slice(0, 22) : "エラー")}
+          {isError && (event.message ? event.message.slice(0, 24) : "エラー")}
         </div>
 
         <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/10 text-slate-300">

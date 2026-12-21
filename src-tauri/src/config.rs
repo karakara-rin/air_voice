@@ -64,8 +64,14 @@ pub struct AppSettings {
     pub auto_paste: bool,
     pub restore_clipboard: bool,
     pub show_overlay: bool,
+    #[serde(default = "default_true")]
+    pub vad_enabled: bool,
     pub language: String,
     pub custom_prompts: CustomPrompts,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -81,6 +87,7 @@ impl Default for AppSettings {
             auto_paste: true,
             restore_clipboard: true,
             show_overlay: true,
+            vad_enabled: true,
             language: "ja".to_string(),
             custom_prompts: CustomPrompts::default(),
         }

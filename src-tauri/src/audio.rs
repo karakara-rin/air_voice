@@ -4,12 +4,22 @@ use hound::{SampleFormat, WavSpec, WavWriter};
 use std::io::Cursor;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 const TARGET_SAMPLE_RATE: u32 = 16_000;
+const VAD_FRAME_MS: usize = 20;
+const VAD_RMS_THRESHOLD: f32 = 0.012;
+const VAD_MIN_SPEECH_FRAMES: usize = 4; // >= 80ms of speech
+const VAD_PADDING_MS: usize = 220;
+
+pub struct RecordingResult {
+    pub wav_bytes: Vec<u8>,
+    pub has_speech: bool,
+}
 
 struct RecordingSession {
-    stop_tx: mpsc::Sender<()>,
-    done_rx: mpsc::Receiver<Result<Vec<u8>>>,
+    stop_tx: mpsc::Sender<bool>,
+    done_rx: mpsc::Receiver<Result<RecordingResult>>,
 }
 
 #[derive(Default)]
@@ -29,7 +39,10 @@ impl AudioRecorder {
             .unwrap_or(false)
     }
 
-    pub fn start(&self) -> Result<()> {
+    pub fn start<F>(&self, on_level: F) -> Result<()>
+    where
+        F: Fn(f32) + Send + 'static,
+    {
         let mut guard = self
             .session
             .lock()
@@ -38,12 +51,12 @@ impl AudioRecorder {
             return Err(anyhow!("Already recording"));
         }
 
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (stop_tx, stop_rx) = mpsc::channel::<bool>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
-        let (done_tx, done_rx) = mpsc::channel::<Result<Vec<u8>>>();
+        let (done_tx, done_rx) = mpsc::channel::<Result<RecordingResult>>();
 
         thread::spawn(move || {
-            let res = run_capture_loop(stop_rx, ready_tx);
+            let res = run_capture_loop(stop_rx, ready_tx, Box::new(on_level));
             let _ = done_tx.send(res);
         });
 
@@ -55,7 +68,7 @@ impl AudioRecorder {
         Ok(())
     }
 
-    pub fn stop(&self) -> Result<Vec<u8>> {
+    pub fn stop(&self, vad_enabled: bool) -> Result<RecordingResult> {
         let session = {
             let mut guard = self
                 .session
@@ -66,7 +79,7 @@ impl AudioRecorder {
                 .ok_or_else(|| anyhow!("Not currently recording"))?
         };
 
-        let _ = session.stop_tx.send(());
+        let _ = session.stop_tx.send(vad_enabled);
         session
             .done_rx
             .recv()
@@ -75,9 +88,10 @@ impl AudioRecorder {
 }
 
 fn run_capture_loop(
-    stop_rx: mpsc::Receiver<()>,
+    stop_rx: mpsc::Receiver<bool>,
     ready_tx: mpsc::Sender<Result<()>>,
-) -> Result<Vec<u8>> {
+    on_level: Box<dyn Fn(f32) + Send>,
+) -> Result<RecordingResult> {
     let host = cpal::default_host();
     let device = match host.default_input_device() {
         Some(d) => d,
@@ -98,41 +112,56 @@ fn run_capture_loop(
 
     let sample_rate = supported_config.sample_rate().0;
     let channels = supported_config.channels() as usize;
-    let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(sample_rate as usize * 10)));
+    let samples: Arc<Mutex<Vec<f32>>> =
+        Arc::new(Mutex::new(Vec::with_capacity(sample_rate as usize * 10)));
     let samples_clone = Arc::clone(&samples);
+
+    let level_state = Arc::new(Mutex::new((Instant::now(), on_level)));
 
     let err_fn = |err| {
         eprintln!("Audio stream error: {err}");
     };
 
     let stream = match supported_config.sample_format() {
-        cpal::SampleFormat::F32 => device.build_input_stream(
-            &supported_config.into(),
-            move |data: &[f32], _| push_mono_f32(data, channels, &samples_clone),
-            err_fn,
-            None,
-        ),
-        cpal::SampleFormat::I16 => device.build_input_stream(
-            &supported_config.into(),
-            move |data: &[i16], _| {
-                let converted: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                push_mono_f32(&converted, channels, &samples_clone);
-            },
-            err_fn,
-            None,
-        ),
-        cpal::SampleFormat::U16 => device.build_input_stream(
-            &supported_config.into(),
-            move |data: &[u16], _| {
-                let converted: Vec<f32> = data
-                    .iter()
-                    .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0)
-                    .collect();
-                push_mono_f32(&converted, channels, &samples_clone);
-            },
-            err_fn,
-            None,
-        ),
+        cpal::SampleFormat::F32 => {
+            let ls = Arc::clone(&level_state);
+            device.build_input_stream(
+                &supported_config.into(),
+                move |data: &[f32], _| {
+                    push_mono_and_emit(data, channels, &samples_clone, &ls);
+                },
+                err_fn,
+                None,
+            )
+        }
+        cpal::SampleFormat::I16 => {
+            let ls = Arc::clone(&level_state);
+            device.build_input_stream(
+                &supported_config.into(),
+                move |data: &[i16], _| {
+                    let converted: Vec<f32> =
+                        data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
+                    push_mono_and_emit(&converted, channels, &samples_clone, &ls);
+                },
+                err_fn,
+                None,
+            )
+        }
+        cpal::SampleFormat::U16 => {
+            let ls = Arc::clone(&level_state);
+            device.build_input_stream(
+                &supported_config.into(),
+                move |data: &[u16], _| {
+                    let converted: Vec<f32> = data
+                        .iter()
+                        .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0)
+                        .collect();
+                    push_mono_and_emit(&converted, channels, &samples_clone, &ls);
+                },
+                err_fn,
+                None,
+            )
+        }
         fmt => {
             let err = anyhow!("Unsupported sample format: {fmt:?}");
             let _ = ready_tx.send(Err(anyhow!("{err}")));
@@ -154,7 +183,7 @@ fn run_capture_loop(
     }
 
     let _ = ready_tx.send(Ok(()));
-    let _ = stop_rx.recv();
+    let vad_enabled = stop_rx.recv().unwrap_or(true);
     drop(stream);
 
     let recorded = samples
@@ -167,20 +196,106 @@ fn run_capture_loop(
     }
 
     let resampled = resample_linear(&recorded, sample_rate, TARGET_SAMPLE_RATE);
-    encode_wav_i16(&resampled, TARGET_SAMPLE_RATE)
+
+    if vad_enabled {
+        let (trimmed, has_speech) = trim_silence_vad(&resampled, TARGET_SAMPLE_RATE);
+        if !has_speech {
+            return Ok(RecordingResult {
+                wav_bytes: Vec::new(),
+                has_speech: false,
+            });
+        }
+        let wav_bytes = encode_wav_i16(&trimmed, TARGET_SAMPLE_RATE)?;
+        Ok(RecordingResult {
+            wav_bytes,
+            has_speech: true,
+        })
+    } else {
+        let wav_bytes = encode_wav_i16(&resampled, TARGET_SAMPLE_RATE)?;
+        Ok(RecordingResult {
+            wav_bytes,
+            has_speech: true,
+        })
+    }
 }
 
-fn push_mono_f32(data: &[f32], channels: usize, target: &Arc<Mutex<Vec<f32>>>) {
+fn push_mono_and_emit(
+    data: &[f32],
+    channels: usize,
+    target: &Arc<Mutex<Vec<f32>>>,
+    level_state: &Arc<Mutex<(Instant, Box<dyn Fn(f32) + Send>)>>,
+) {
+    let mut sum_sq = 0.0f32;
+    let mut count = 0usize;
+
     if let Ok(mut buf) = target.lock() {
         if channels <= 1 {
             buf.extend_from_slice(data);
+            for &s in data {
+                sum_sq += s * s;
+            }
+            count = data.len();
         } else {
             for frame in data.chunks(channels) {
                 let sum: f32 = frame.iter().copied().sum();
-                buf.push(sum / frame.len() as f32);
+                let mono = sum / frame.len() as f32;
+                buf.push(mono);
+                sum_sq += mono * mono;
+                count += 1;
             }
         }
     }
+
+    if count > 0 {
+        if let Ok(mut state) = level_state.lock() {
+            if state.0.elapsed() >= Duration::from_millis(33) {
+                state.0 = Instant::now();
+                let rms = (sum_sq / count as f32).sqrt();
+                // Perceptual scaling so normal speech spans ~0.2..1.0
+                let normalized = (rms * 10.0).sqrt().clamp(0.0, 1.0);
+                (state.1)(normalized);
+            }
+        }
+    }
+}
+
+/// Trims leading and trailing silence using frame-level RMS VAD.
+/// Returns `(trimmed_samples, has_speech)`.
+pub fn trim_silence_vad(samples: &[f32], sample_rate: u32) -> (Vec<f32>, bool) {
+    let frame_len = ((sample_rate as usize) * VAD_FRAME_MS / 1000).max(1);
+    if samples.len() < frame_len {
+        return (Vec::new(), false);
+    }
+
+    let mut active_frames = 0usize;
+    let mut first_active: Option<usize> = None;
+    let mut last_active: Option<usize> = None;
+
+    for (idx, chunk) in samples.chunks(frame_len).enumerate() {
+        let sum_sq: f32 = chunk.iter().map(|&s| s * s).sum();
+        let rms = (sum_sq / chunk.len() as f32).sqrt();
+        if rms >= VAD_RMS_THRESHOLD {
+            active_frames += 1;
+            if first_active.is_none() {
+                first_active = Some(idx);
+            }
+            last_active = Some(idx);
+        }
+    }
+
+    if active_frames < VAD_MIN_SPEECH_FRAMES {
+        return (Vec::new(), false);
+    }
+
+    let pad_frames = (VAD_PADDING_MS / VAD_FRAME_MS).max(1);
+    let total_frames = samples.len().div_ceil(frame_len);
+    let start_frame = first_active.unwrap_or(0).saturating_sub(pad_frames);
+    let end_frame = (last_active.unwrap_or(0) + pad_frames + 1).min(total_frames);
+
+    let start_sample = (start_frame * frame_len).min(samples.len());
+    let end_sample = (end_frame * frame_len).min(samples.len());
+
+    (samples[start_sample..end_sample].to_vec(), true)
 }
 
 fn resample_linear(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
@@ -220,4 +335,30 @@ fn encode_wav_i16(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
         writer.finalize()?;
     }
     Ok(cursor.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vad_detects_pure_silence() {
+        let silence = vec![0.001f32; 16_000]; // 1 second of near-silence
+        let (trimmed, has_speech) = trim_silence_vad(&silence, 16_000);
+        assert!(!has_speech);
+        assert!(trimmed.is_empty());
+    }
+
+    #[test]
+    fn test_vad_trims_leading_and_trailing_silence() {
+        let mut samples = vec![0.0f32; 16_000]; // 1s leading silence
+        samples.extend(vec![0.15f32; 8_000]); // 0.5s speech
+        samples.extend(vec![0.0f32; 16_000]); // 1s trailing silence
+
+        let (trimmed, has_speech) = trim_silence_vad(&samples, 16_000);
+        assert!(has_speech);
+        // Should keep 0.5s speech + ~0.22s padding on each side (< 1.2s total vs 2.5s original)
+        assert!(trimmed.len() > 8_000);
+        assert!(trimmed.len() < 18_000);
+    }
 }

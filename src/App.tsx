@@ -772,6 +772,17 @@ export default function App() {
                   />
                   録音ステータスをフローティング表示
                 </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.vad_enabled}
+                    onChange={(e) =>
+                      updateSettings({ ...settings, vad_enabled: e.target.checked })
+                    }
+                    className="accent-sky-500"
+                  />
+                  無音カット（VAD）を有効にする
+                </label>
               </div>
             </div>
 

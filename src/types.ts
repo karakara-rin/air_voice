@@ -20,6 +20,7 @@ export interface AppSettings {
   auto_paste: boolean;
   restore_clipboard: boolean;
   show_overlay: boolean;
+  vad_enabled: boolean;
   language: string;
   custom_prompts: CustomPrompts;
 }
