@@ -450,6 +450,7 @@ pub fn run() {
                 status: Mutex::new("idle".to_string()),
             });
             app.manage(state);
+            let _ = app.emit("bootstrap-ready", ());
 
             if let Err(e) = register_hotkey(app.handle(), &initial_hotkey) {
                 eprintln!("Initial hotkey registration warning: {e}");

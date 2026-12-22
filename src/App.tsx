@@ -44,6 +44,7 @@ export default function App() {
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [status, setStatus] = useState<PipelineEvent["status"]>("idle");
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
 
   // Quick Groq key input for onboarding
   const [quickGroqKey, setQuickGroqKey] = useState("");
@@ -69,21 +70,33 @@ export default function App() {
     setTimeout(() => setToast(null), 2600);
   }, []);
 
-  const loadBootstrap = useCallback(async () => {
-    try {
-      const data = await invoke<BootstrapState>("get_bootstrap_state");
-      setSettings(data.settings);
-      setKeyStatus(data.key_status);
-      setDictionary(data.dictionary);
-      setHistory(data.history);
-      setStatus((data.status as PipelineEvent["status"]) || "idle");
-    } catch (err) {
-      console.error("Bootstrap error:", err);
+  const loadBootstrap = useCallback(async (retries = 10) => {
+    setBootstrapError(null);
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        const data = await invoke<BootstrapState>("get_bootstrap_state");
+        setSettings(data.settings);
+        setKeyStatus(data.key_status);
+        setDictionary(data.dictionary);
+        setHistory(data.history);
+        setStatus((data.status as PipelineEvent["status"]) || "idle");
+        return;
+      } catch (err) {
+        if (attempt < retries) {
+          await new Promise((r) => setTimeout(r, 200));
+          continue;
+        }
+        console.error("Bootstrap error:", err);
+        setBootstrapError(String(err));
+      }
     }
   }, []);
 
   useEffect(() => {
     loadBootstrap();
+    const unlistenReady = listen("bootstrap-ready", () => {
+      loadBootstrap();
+    });
     const unlistenStatus = listen<PipelineEvent>("pipeline-status", (e) => {
       setStatus(e.payload.status);
       setStatusMessage(e.payload.message ?? null);
@@ -92,6 +105,7 @@ export default function App() {
       loadBootstrap();
     });
     return () => {
+      unlistenReady.then((fn) => fn());
       unlistenStatus.then((fn) => fn());
       unlistenHistory.then((fn) => fn());
     };
@@ -215,8 +229,21 @@ export default function App() {
 
   if (!settings) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-950 text-slate-400 text-sm">
-        読み込み中...
+      <div className="min-h-screen flex flex-col items-center justify-center gap-3 bg-slate-950 text-slate-400 text-sm px-6 text-center">
+        {bootstrapError ? (
+          <>
+            <p className="text-rose-400 font-medium">起動処理に失敗しました</p>
+            <p className="text-xs text-slate-500 max-w-md break-all">{bootstrapError}</p>
+            <button
+              onClick={() => loadBootstrap()}
+              className="mt-1 px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium transition-colors"
+            >
+              再試行
+            </button>
+          </>
+        ) : (
+          "読み込み中..."
+        )}
       </div>
     );
   }
