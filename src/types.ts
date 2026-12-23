@@ -29,6 +29,7 @@ export interface ApiKeyStatus {
   groq: boolean;
   openai: boolean;
   gemini: boolean;
+  using_plaintext_fallback?: boolean;
 }
 
 export interface DictionaryEntry {

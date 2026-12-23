@@ -125,14 +125,17 @@ pub struct ApiKeyStatus {
     pub groq: bool,
     pub openai: bool,
     pub gemini: bool,
+    #[serde(default)]
+    pub using_plaintext_fallback: bool,
 }
 
 impl ApiKeys {
-    pub fn status(&self) -> ApiKeyStatus {
+    pub fn status(&self, using_plaintext_fallback: bool) -> ApiKeyStatus {
         ApiKeyStatus {
             groq: self.groq.as_deref().is_some_and(|s| !s.trim().is_empty()),
             openai: self.openai.as_deref().is_some_and(|s| !s.trim().is_empty()),
             gemini: self.gemini.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            using_plaintext_fallback,
         }
     }
 }
@@ -144,6 +147,11 @@ pub struct ConfigStore {
 impl ConfigStore {
     pub fn new(data_dir: PathBuf) -> Result<Self> {
         fs::create_dir_all(&data_dir).context("Failed to create app data directory")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700));
+        }
         Ok(Self { data_dir })
     }
 
@@ -231,6 +239,10 @@ impl ConfigStore {
 
         Ok(())
     }
+
+    pub fn has_plaintext_fallback(&self) -> bool {
+        self.fallback_keys_path().exists()
+    }
 }
 
 fn clean_opt(val: Option<&str>) -> Option<String> {
@@ -266,6 +278,48 @@ fn read_json_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> 
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let data = serde_json::to_string_pretty(value)?;
-    fs::write(path, data)?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(data.as_bytes())?;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, data)?;
+    }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn test_config_store_restrictive_permissions() {
+        let dir = std::env::temp_dir().join(format!("air_voice_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let store = ConfigStore::new(dir.clone()).unwrap();
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        store.save_settings(&AppSettings::default()).unwrap();
+        let file_mode = fs::metadata(dir.join("settings.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

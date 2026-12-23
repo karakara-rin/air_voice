@@ -609,6 +609,11 @@ export default function App() {
                 <p className="text-xs text-slate-400 mt-0.5">
                   キーは OS の資格情報ストアに安全に保存され、外部サーバーには送信されません。
                 </p>
+                {keyStatus.using_plaintext_fallback && (
+                  <p className="text-xs text-amber-300 bg-amber-950/50 border border-amber-500/30 rounded-lg px-3 py-2 mt-2">
+                    注意: OS の資格情報ストアを利用できないため、ローカル設定ディレクトリ内の制限付きファイル（0600）に保存されています。
+                  </p>
+                )}
               </div>
 
               <div className="space-y-3">

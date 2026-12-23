@@ -12,8 +12,9 @@ pub fn paste_text(text: &str, restore_clipboard: bool) -> Result<()> {
         None
     };
 
+    let expected_pasted = text.to_string();
     clipboard
-        .set_text(text.to_string())
+        .set_text(expected_pasted.clone())
         .map_err(|e| anyhow!("クリップボードへの書き込みに失敗しました: {e}"))?;
 
     // Give the OS a brief moment to settle clipboard ownership
@@ -25,7 +26,9 @@ pub fn paste_text(text: &str, restore_clipboard: bool) -> Result<()> {
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(280));
             if let Ok(mut cb) = Clipboard::new() {
-                let _ = cb.set_text(prev);
+                if cb.get_text().ok().as_deref() == Some(expected_pasted.as_str()) {
+                    let _ = cb.set_text(prev);
+                }
             }
         });
     }

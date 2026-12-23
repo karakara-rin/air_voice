@@ -21,6 +21,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 pub struct AppState {
     pub store: ConfigStore,
     pub recorder: AudioRecorder,
+    pub http_client: reqwest::Client,
     pub settings: Mutex<AppSettings>,
     pub dictionary: Mutex<Vec<DictionaryEntry>>,
     pub history: Mutex<Vec<HistoryItem>>,
@@ -110,6 +111,14 @@ fn start_recording_internal(app: &AppHandle, state: &Arc<AppState>) {
     if state.recorder.is_recording() {
         return;
     }
+    let is_busy = state
+        .status
+        .lock()
+        .map(|s| s.as_str() == "transcribing" || s.as_str() == "formatting")
+        .unwrap_or(false);
+    if is_busy {
+        return;
+    }
     let app_handle = app.clone();
     match state.recorder.start(move |level| {
         let _ = app_handle.emit("audio-level", level);
@@ -174,14 +183,17 @@ fn stop_and_process_internal(app: AppHandle, state: Arc<AppState>) {
             .unwrap_or_default();
 
         let stt_start = Instant::now();
-        let raw_text = match stt::transcribe_wav(wav_bytes, &settings, &keys, &dictionary).await {
-            Ok(t) => t,
-            Err(e) => {
-                emit_status(&app, &state, "error", Some(e.to_string()));
-                schedule_overlay_hide(app);
-                return;
-            }
-        };
+        let raw_text =
+            match stt::transcribe_wav(&state.http_client, wav_bytes, &settings, &keys, &dictionary)
+                .await
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    emit_status(&app, &state, "error", Some(e.to_string()));
+                    schedule_overlay_hide(app);
+                    return;
+                }
+            };
         let stt_ms = stt_start.elapsed().as_millis() as u64;
 
         if raw_text.trim().is_empty() {
@@ -193,17 +205,24 @@ fn stop_and_process_internal(app: AppHandle, state: Arc<AppState>) {
         emit_status(&app, &state, "formatting", None);
 
         let fmt_start = Instant::now();
-        let formatted_text =
-            match formatter::format_transcript(&raw_text, &settings, &keys, &dictionary, None).await
-            {
-                Ok(t) if !t.trim().is_empty() => t,
-                Ok(_) => raw_text.clone(),
-                Err(e) => {
-                    emit_status(&app, &state, "error", Some(e.to_string()));
-                    schedule_overlay_hide(app);
-                    return;
-                }
-            };
+        let formatted_text = match formatter::format_transcript(
+            &state.http_client,
+            &raw_text,
+            &settings,
+            &keys,
+            &dictionary,
+            None,
+        )
+        .await
+        {
+            Ok(t) if !t.trim().is_empty() => t,
+            Ok(_) => raw_text.clone(),
+            Err(e) => {
+                emit_status(&app, &state, "error", Some(e.to_string()));
+                schedule_overlay_hide(app);
+                return;
+            }
+        };
         let format_ms = fmt_start.elapsed().as_millis() as u64;
 
         let item = HistoryItem {
@@ -240,12 +259,12 @@ fn stop_and_process_internal(app: AppHandle, state: Arc<AppState>) {
 }
 
 fn register_hotkey(app: &AppHandle, hotkey_str: &str) -> Result<(), String> {
-    let gs = app.global_shortcut();
-    let _ = gs.unregister_all();
-
     let shortcut: Shortcut = hotkey_str
         .parse()
         .map_err(|e| format!("ショートカットの形式が不正です ({hotkey_str}): {e:?}"))?;
+
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
 
     gs.on_shortcut(shortcut, |app_handle, _shortcut, event| {
         let state = app_handle.state::<Arc<AppState>>().inner().clone();
@@ -279,7 +298,11 @@ fn register_hotkey(app: &AppHandle, hotkey_str: &str) -> Result<(), String> {
 #[tauri::command]
 fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<BootstrapState, String> {
     let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
-    let key_status = state.api_keys.lock().map_err(|e| e.to_string())?.status();
+    let key_status = state
+        .api_keys
+        .lock()
+        .map_err(|e| e.to_string())?
+        .status(state.store.has_plaintext_fallback());
     let dictionary = state.dictionary.lock().map_err(|e| e.to_string())?.clone();
     let history = state.history.lock().map_err(|e| e.to_string())?.clone();
     let status = state.status.lock().map_err(|e| e.to_string())?.clone();
@@ -299,6 +322,28 @@ fn save_settings(
     state: State<'_, Arc<AppState>>,
     new_settings: AppSettings,
 ) -> Result<(), String> {
+    if !formatter::is_valid_model_id(&new_settings.stt_model) {
+        return Err("不正なSTTモデル名です".to_string());
+    }
+    if !formatter::is_valid_model_id(&new_settings.llm_model) {
+        return Err("不正なLLMモデル名です".to_string());
+    }
+    let lang = new_settings.language.trim();
+    if lang.len() > 16
+        || !lang
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err("不正な言語コードです".to_string());
+    }
+
+    if new_settings.custom_prompts.chat.chars().count() > 4000
+        || new_settings.custom_prompts.email.chars().count() > 4000
+        || new_settings.custom_prompts.memo.chars().count() > 4000
+    {
+        return Err("カスタムプロンプトは4000文字以内で入力してください".to_string());
+    }
+
     let old_hotkey = state
         .settings
         .lock()
@@ -307,7 +352,10 @@ fn save_settings(
         .clone();
 
     if old_hotkey != new_settings.hotkey {
-        register_hotkey(&app, &new_settings.hotkey)?;
+        if let Err(err) = register_hotkey(&app, &new_settings.hotkey) {
+            let _ = register_hotkey(&app, &old_hotkey);
+            return Err(err);
+        }
     }
 
     state
@@ -337,7 +385,7 @@ fn save_api_keys(
     }
 
     state.store.save_api_keys(&keys).map_err(|e| e.to_string())?;
-    Ok(keys.status())
+    Ok(keys.status(state.store.has_plaintext_fallback()))
 }
 
 #[tauri::command]
@@ -345,6 +393,17 @@ fn save_dictionary(
     state: State<'_, Arc<AppState>>,
     entries: Vec<DictionaryEntry>,
 ) -> Result<(), String> {
+    if entries.len() > 500 {
+        return Err("辞書は最大500件まで登録できます".to_string());
+    }
+    for entry in &entries {
+        if entry.word.chars().count() > 200
+            || entry.reading.as_ref().is_some_and(|r| r.chars().count() > 200)
+            || entry.note.as_ref().is_some_and(|n| n.chars().count() > 200)
+        {
+            return Err("辞書の各項目は200文字以内で入力してください".to_string());
+        }
+    }
     state
         .store
         .save_dictionary(&entries)
@@ -394,9 +453,16 @@ async fn reformat_history_item(
     let dictionary = state.dictionary.lock().map_err(|e| e.to_string())?.clone();
 
     let fmt_start = Instant::now();
-    let formatted = formatter::format_transcript(&raw_text, &settings, &keys, &dictionary, Some(&mode))
-        .await
-        .map_err(|e| e.to_string())?;
+    let formatted = formatter::format_transcript(
+        &state.http_client,
+        &raw_text,
+        &settings,
+        &keys,
+        &dictionary,
+        Some(&mode),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     let format_ms = fmt_start.elapsed().as_millis() as u64;
 
     let mut updated_item = None;
@@ -425,7 +491,6 @@ fn copy_to_clipboard(text: String) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -439,10 +504,16 @@ pub fn run() {
             let api_keys = store.load_api_keys();
 
             let initial_hotkey = settings.hotkey.clone();
+            let http_client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
+                .build()
+                .expect("Failed to initialize HTTP client");
 
             let state = Arc::new(AppState {
                 store,
                 recorder: AudioRecorder::new(),
+                http_client,
                 settings: Mutex::new(settings),
                 dictionary: Mutex::new(dictionary),
                 history: Mutex::new(history),

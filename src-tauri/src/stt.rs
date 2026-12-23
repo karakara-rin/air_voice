@@ -24,11 +24,16 @@ pub fn build_whisper_prompt(dictionary: &[DictionaryEntry]) -> String {
 }
 
 pub async fn transcribe_wav(
+    client: &reqwest::Client,
     wav_bytes: Vec<u8>,
     settings: &AppSettings,
     keys: &ApiKeys,
     dictionary: &[DictionaryEntry],
 ) -> Result<String> {
+    if !crate::formatter::is_valid_model_id(&settings.stt_model) {
+        return Err(anyhow!("不正なSTTモデル名が指定されています"));
+    }
+
     let (endpoint, api_key) = match settings.stt_provider {
         SttProvider::Groq => (
             "https://api.groq.com/openai/v1/audio/transcriptions",
@@ -53,30 +58,33 @@ pub async fn transcribe_wav(
 
     let mut form = Form::new()
         .part("file", file_part)
-        .text("model", settings.stt_model.clone())
+        .text("model", settings.stt_model.trim().to_string())
         .text("response_format", "json")
         .text("prompt", build_whisper_prompt(dictionary));
 
     if !settings.language.trim().is_empty() {
-        form = form.text("language", settings.language.clone());
+        form = form.text("language", settings.language.trim().to_string());
     }
 
-    let client = reqwest::Client::new();
     let res = client
         .post(endpoint)
         .bearer_auth(api_key.trim())
         .multipart(form)
         .send()
         .await
-        .context("STT APIへの接続に失敗しました")?;
+        .map_err(|_| anyhow!("STT APIへの接続に失敗しました"))?;
 
     let status = res.status();
     if !status.is_success() {
         let body = res.text().await.unwrap_or_default();
-        return Err(anyhow!("STT APIエラー ({status}): {body}"));
+        eprintln!("STT API error ({status}): {body}");
+        return Err(anyhow!("STT APIエラー (HTTP {})", status.as_u16()));
     }
 
-    let parsed: TranscriptionResponse = res.json().await.context("STTレスポンスの解析に失敗しました")?;
+    let parsed: TranscriptionResponse = res
+        .json()
+        .await
+        .map_err(|_| anyhow!("STTレスポンスの解析に失敗しました"))?;
     Ok(parsed.text.trim().to_string())
 }
 

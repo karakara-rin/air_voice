@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const TARGET_SAMPLE_RATE: u32 = 16_000;
+const MAX_RECORDING_SECONDS: usize = 600; // 10 minutes max buffer
 const VAD_FRAME_MS: usize = 20;
 const VAD_RMS_THRESHOLD: f32 = 0.012;
 const VAD_MIN_SPEECH_FRAMES: usize = 4; // >= 80ms of speech
@@ -112,6 +113,7 @@ fn run_capture_loop(
 
     let sample_rate = supported_config.sample_rate().0;
     let channels = supported_config.channels() as usize;
+    let max_samples = (sample_rate as usize).saturating_mul(MAX_RECORDING_SECONDS);
     let samples: Arc<Mutex<Vec<f32>>> =
         Arc::new(Mutex::new(Vec::with_capacity(sample_rate as usize * 10)));
     let samples_clone = Arc::clone(&samples);
@@ -128,7 +130,7 @@ fn run_capture_loop(
             device.build_input_stream(
                 &supported_config.into(),
                 move |data: &[f32], _| {
-                    push_mono_and_emit(data, channels, &samples_clone, &ls);
+                    push_mono_and_emit(data, channels, max_samples, &samples_clone, &ls);
                 },
                 err_fn,
                 None,
@@ -141,7 +143,7 @@ fn run_capture_loop(
                 move |data: &[i16], _| {
                     let converted: Vec<f32> =
                         data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                    push_mono_and_emit(&converted, channels, &samples_clone, &ls);
+                    push_mono_and_emit(&converted, channels, max_samples, &samples_clone, &ls);
                 },
                 err_fn,
                 None,
@@ -156,7 +158,7 @@ fn run_capture_loop(
                         .iter()
                         .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0)
                         .collect();
-                    push_mono_and_emit(&converted, channels, &samples_clone, &ls);
+                    push_mono_and_emit(&converted, channels, max_samples, &samples_clone, &ls);
                 },
                 err_fn,
                 None,
@@ -222,6 +224,7 @@ fn run_capture_loop(
 fn push_mono_and_emit(
     data: &[f32],
     channels: usize,
+    max_samples: usize,
     target: &Arc<Mutex<Vec<f32>>>,
     level_state: &Arc<Mutex<(Instant, Box<dyn Fn(f32) + Send>)>>,
 ) {
@@ -229,19 +232,23 @@ fn push_mono_and_emit(
     let mut count = 0usize;
 
     if let Ok(mut buf) = target.lock() {
-        if channels <= 1 {
-            buf.extend_from_slice(data);
-            for &s in data {
-                sum_sq += s * s;
-            }
-            count = data.len();
-        } else {
-            for frame in data.chunks(channels) {
-                let sum: f32 = frame.iter().copied().sum();
-                let mono = sum / frame.len() as f32;
-                buf.push(mono);
-                sum_sq += mono * mono;
-                count += 1;
+        let remaining = max_samples.saturating_sub(buf.len());
+        if remaining > 0 {
+            if channels <= 1 {
+                let take = data.len().min(remaining);
+                buf.extend_from_slice(&data[..take]);
+                for &s in &data[..take] {
+                    sum_sq += s * s;
+                }
+                count = take;
+            } else {
+                for frame in data.chunks(channels).take(remaining) {
+                    let sum: f32 = frame.iter().copied().sum();
+                    let mono = sum / frame.len() as f32;
+                    buf.push(mono);
+                    sum_sq += mono * mono;
+                    count += 1;
+                }
             }
         }
     }
