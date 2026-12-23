@@ -1,6 +1,6 @@
 [package]
 name = "air_voice"
-version = "0.1.1"
+version = "0.1.2"
 description = "BYOK Japanese-specialized voice input & AI formatting desktop app"
 authors = ["karakara-rin"]
 edition = "2021"
