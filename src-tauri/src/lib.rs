@@ -11,6 +11,7 @@ use crate::config::{
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
@@ -27,6 +28,8 @@ pub struct AppState {
     pub history: Mutex<Vec<HistoryItem>>,
     pub api_keys: Mutex<ApiKeys>,
     pub status: Mutex<String>,
+    pub pipeline_generation: AtomicU64,
+    pub active_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -72,12 +75,12 @@ fn emit_status(app: &AppHandle, state: &AppState, status: &str, message: Option<
     if show_overlay {
         if let Some(overlay) = app.get_webview_window("overlay") {
             match status {
-                "recording" | "transcribing" | "formatting" | "done" | "error" => {
+                "recording" | "transcribing" | "formatting" | "done" | "error" | "cancelled" => {
                     if let Ok(Some(monitor)) = overlay.current_monitor() {
                         let size = monitor.size();
                         let scale = monitor.scale_factor();
-                        let win_w = (300.0 * scale) as i32;
-                        let win_h = (58.0 * scale) as i32;
+                        let win_w = (360.0 * scale) as i32;
+                        let win_h = (62.0 * scale) as i32;
                         let x = (size.width as i32 - win_w) / 2;
                         let y = size.height as i32 - win_h - (68.0 * scale) as i32;
                         let _ = overlay.set_position(PhysicalPosition::new(x, y));
@@ -94,14 +97,14 @@ fn emit_status(app: &AppHandle, state: &AppState, status: &str, message: Option<
 
 fn schedule_overlay_hide(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1600)).await;
+        tokio::time::sleep(Duration::from_millis(1400)).await;
         let state = app.state::<Arc<AppState>>();
         let current = state
             .status
             .lock()
             .map(|s| s.clone())
             .unwrap_or_else(|_| "idle".to_string());
-        if current == "done" || current == "error" {
+        if current == "done" || current == "error" || current == "cancelled" {
             emit_status(&app, &state, "idle", None);
         }
     });
@@ -163,9 +166,17 @@ fn stop_and_process_internal(app: AppHandle, state: Arc<AppState>) {
     }
 
     let wav_bytes = recording.wav_bytes;
+    let gen = state.pipeline_generation.fetch_add(1, Ordering::SeqCst) + 1;
     emit_status(&app, &state, "transcribing", None);
 
-    tauri::async_runtime::spawn(async move {
+    let app_clone = app.clone();
+    let state_clone = Arc::clone(&state);
+    let handle = tauri::async_runtime::spawn(async move {
+        let app = app_clone;
+        let state = state_clone;
+
+        let is_cancelled = || state.pipeline_generation.load(Ordering::SeqCst) != gen;
+
         let settings = state
             .settings
             .lock()
@@ -189,12 +200,18 @@ fn stop_and_process_internal(app: AppHandle, state: Arc<AppState>) {
             {
                 Ok(t) => t,
                 Err(e) => {
-                    emit_status(&app, &state, "error", Some(e.to_string()));
-                    schedule_overlay_hide(app);
+                    if !is_cancelled() {
+                        emit_status(&app, &state, "error", Some(e.to_string()));
+                        schedule_overlay_hide(app);
+                    }
                     return;
                 }
             };
         let stt_ms = stt_start.elapsed().as_millis() as u64;
+
+        if is_cancelled() {
+            return;
+        }
 
         if raw_text.trim().is_empty() {
             emit_status(&app, &state, "error", Some("音声が認識されませんでした".to_string()));
@@ -218,12 +235,18 @@ fn stop_and_process_internal(app: AppHandle, state: Arc<AppState>) {
             Ok(t) if !t.trim().is_empty() => t,
             Ok(_) => raw_text.clone(),
             Err(e) => {
-                emit_status(&app, &state, "error", Some(e.to_string()));
-                schedule_overlay_hide(app);
+                if !is_cancelled() {
+                    emit_status(&app, &state, "error", Some(e.to_string()));
+                    schedule_overlay_hide(app);
+                }
                 return;
             }
         };
         let format_ms = fmt_start.elapsed().as_millis() as u64;
+
+        if is_cancelled() {
+            return;
+        }
 
         let item = HistoryItem {
             id: format!("{}", Utc::now().timestamp_millis()),
@@ -256,6 +279,13 @@ fn stop_and_process_internal(app: AppHandle, state: Arc<AppState>) {
         emit_status(&app, &state, "done", Some(formatted_text));
         schedule_overlay_hide(app);
     });
+
+    if let Ok(mut task_guard) = state.active_task.lock() {
+        if let Some(prev) = task_guard.take() {
+            prev.abort();
+        }
+        *task_guard = Some(handle);
+    }
 }
 
 fn register_hotkey(app: &AppHandle, hotkey_str: &str) -> Result<(), String> {
@@ -422,6 +452,19 @@ fn clear_history(state: State<'_, Arc<AppState>>) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn delete_history_item(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<(), String> {
+    let mut guard = state.history.lock().map_err(|e| e.to_string())?;
+    guard.retain(|item| item.id != id);
+    state.store.save_history(&guard).map_err(|e| e.to_string())?;
+    let _ = app.emit("history-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
 fn toggle_recording(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
     let arc = state.inner().clone();
     if arc.recorder.is_recording() {
@@ -429,6 +472,43 @@ fn toggle_recording(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(
     } else {
         start_recording_internal(&app, &arc);
     }
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_pipeline(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let arc = state.inner().clone();
+    arc.pipeline_generation.fetch_add(1, Ordering::SeqCst);
+
+    let was_recording = arc.recorder.is_recording();
+    if was_recording {
+        let _ = arc.recorder.cancel();
+    }
+
+    let mut had_task = false;
+    if let Ok(mut task_guard) = arc.active_task.lock() {
+        if let Some(handle) = task_guard.take() {
+            handle.abort();
+            had_task = true;
+        }
+    }
+
+    let current_status = arc
+        .status
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "idle".to_string());
+
+    if was_recording
+        || had_task
+        || current_status == "recording"
+        || current_status == "transcribing"
+        || current_status == "formatting"
+    {
+        emit_status(&app, &arc, "cancelled", None);
+        schedule_overlay_hide(app);
+    }
+
     Ok(())
 }
 
@@ -519,6 +599,8 @@ pub fn run() {
                 history: Mutex::new(history),
                 api_keys: Mutex::new(api_keys),
                 status: Mutex::new("idle".to_string()),
+                pipeline_generation: AtomicU64::new(0),
+                active_task: Mutex::new(None),
             });
             app.manage(state);
             let _ = app.emit("bootstrap-ready", ());
@@ -571,7 +653,9 @@ pub fn run() {
             save_api_keys,
             save_dictionary,
             clear_history,
+            delete_history_item,
             toggle_recording,
+            cancel_pipeline,
             reformat_history_item,
             copy_to_clipboard
         ])
