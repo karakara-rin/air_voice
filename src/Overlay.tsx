@@ -40,12 +40,12 @@ export default function Overlay() {
   return (
     <div className="h-screen w-screen flex items-center justify-center p-1 bg-transparent">
       <div
-        className={`flex items-center gap-3 px-4 py-2 rounded-full shadow-2xl border backdrop-blur-md transition-colors ${
+        className={`flex items-center gap-3 px-4 py-2 rounded-full shadow-[0_8px_24px_rgba(0,0,0,0.12)] border backdrop-blur-md transition-colors ${
           isError
-            ? "bg-rose-950/95 border-rose-500/50 text-rose-100"
+            ? "bg-red-50/95 border-red-200 text-red-900"
             : isDone
-              ? "bg-emerald-950/95 border-emerald-500/50 text-emerald-100"
-              : "bg-slate-900/95 border-slate-700/80 text-slate-100"
+              ? "bg-emerald-50/95 border-emerald-200 text-emerald-900"
+              : "bg-white/95 border-zinc-200/90 text-zinc-900"
         }`}
       >
         {isRecording && (
@@ -54,16 +54,14 @@ export default function Overlay() {
               <span
                 key={idx}
                 style={{ height: `${Math.max(20, Math.round(v * 100))}%` }}
-                className={`w-1 rounded-full transition-all duration-75 ${
-                  idx >= 2 ? "bg-indigo-400" : "bg-sky-400"
-                }`}
+                className="w-1 rounded-full bg-zinc-900 transition-all duration-75"
               />
             ))}
           </div>
         )}
-        {isBusy && <Loader2 className="w-4 h-4 text-sky-400 animate-spin" />}
-        {isDone && <CheckCircle2 className="w-4 h-4 text-emerald-400" />}
-        {isError && <AlertCircle className="w-4 h-4 text-rose-400" />}
+        {isBusy && <Loader2 className="w-4 h-4 text-zinc-700 animate-spin" />}
+        {isDone && <CheckCircle2 className="w-4 h-4 text-emerald-600" />}
+        {isError && <AlertCircle className="w-4 h-4 text-red-600" />}
 
         <div className="text-xs font-medium tracking-wide whitespace-nowrap">
           {isRecording && "録音中..."}
@@ -73,7 +71,7 @@ export default function Overlay() {
           {isError && (event.message ? event.message.slice(0, 24) : "エラー")}
         </div>
 
-        <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/10 text-slate-300">
+        <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-600">
           {TONE_LABELS[event.mode]}
         </span>
       </div>
