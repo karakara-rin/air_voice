@@ -19,7 +19,7 @@ pub struct RecordingResult {
 }
 
 struct RecordingSession {
-    stop_tx: mpsc::Sender<bool>,
+    stop_tx: mpsc::Sender<Option<bool>>,
     done_rx: mpsc::Receiver<Result<RecordingResult>>,
 }
 
@@ -52,7 +52,7 @@ impl AudioRecorder {
             return Err(anyhow!("Already recording"));
         }
 
-        let (stop_tx, stop_rx) = mpsc::channel::<bool>();
+        let (stop_tx, stop_rx) = mpsc::channel::<Option<bool>>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let (done_tx, done_rx) = mpsc::channel::<Result<RecordingResult>>();
 
@@ -80,16 +80,32 @@ impl AudioRecorder {
                 .ok_or_else(|| anyhow!("Not currently recording"))?
         };
 
-        let _ = session.stop_tx.send(vad_enabled);
+        let _ = session.stop_tx.send(Some(vad_enabled));
         session
             .done_rx
             .recv()
             .context("Failed to receive recorded audio")?
     }
+
+    pub fn cancel(&self) -> Result<()> {
+        let session = {
+            let mut guard = self
+                .session
+                .lock()
+                .map_err(|_| anyhow!("Audio recorder lock poisoned"))?;
+            guard.take()
+        };
+
+        if let Some(session) = session {
+            let _ = session.stop_tx.send(None);
+            let _ = session.done_rx.recv();
+        }
+        Ok(())
+    }
 }
 
 fn run_capture_loop(
-    stop_rx: mpsc::Receiver<bool>,
+    stop_rx: mpsc::Receiver<Option<bool>>,
     ready_tx: mpsc::Sender<Result<()>>,
     on_level: Box<dyn Fn(f32) + Send>,
 ) -> Result<RecordingResult> {
@@ -185,8 +201,15 @@ fn run_capture_loop(
     }
 
     let _ = ready_tx.send(Ok(()));
-    let vad_enabled = stop_rx.recv().unwrap_or(true);
+    let stop_cmd = stop_rx.recv().unwrap_or(None);
     drop(stream);
+
+    let Some(vad_enabled) = stop_cmd else {
+        return Ok(RecordingResult {
+            wav_bytes: Vec::new(),
+            has_speech: false,
+        });
+    };
 
     let recorded = samples
         .lock()

@@ -58,7 +58,7 @@ export interface BootstrapState {
 }
 
 export interface PipelineEvent {
-  status: "idle" | "recording" | "transcribing" | "formatting" | "done" | "error";
+  status: "idle" | "recording" | "transcribing" | "formatting" | "done" | "error" | "cancelled";
   mode: ToneMode;
   message?: string | null;
 }
