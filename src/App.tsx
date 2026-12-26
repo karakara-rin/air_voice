@@ -229,7 +229,7 @@ export default function App() {
 
   if (!settings) {
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center gap-3 bg-zinc-50 text-zinc-500 text-sm px-6 text-center">
+      <div className="min-h-screen flex flex-col items-center justify-center gap-3 bg-white text-zinc-500 text-sm px-6 text-center">
         {bootstrapError ? (
           <>
             <p className="text-red-600 font-medium">起動処理に失敗しました</p>
@@ -260,7 +260,7 @@ export default function App() {
   const isBusy = status === "transcribing" || status === "formatting";
 
   return (
-    <div className="min-h-screen bg-zinc-50 text-zinc-900 flex flex-col">
+    <div className="min-h-screen bg-white text-zinc-900 flex flex-col">
       {/* Toast */}
       {toast && (
         <div className="fixed bottom-5 right-5 z-50 bg-zinc-900 text-white text-xs font-medium px-3.5 py-2 rounded-lg shadow-lg">
